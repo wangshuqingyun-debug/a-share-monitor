@@ -1,0 +1,47 @@
+name: WeChat Push Test
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+
+    steps:
+      - name: Send WeChat Message
+        env:
+          SENDKEY: ${{ secrets.SERVERCHAN_SENDKEY }}
+        run: |
+          python3 - <<'PY'
+          import os
+          import json
+          import urllib.parse
+          import urllib.request
+
+          key = os.environ["SENDKEY"]
+          if not key:
+              raise SystemExit("SendKey is missing")
+
+          url = f"https://sctapi.ftqq.com/{key}.send"
+          data = urllib.parse.urlencode({
+              "title": "A股监测系统：云端测试成功",
+              "desp": "GitHub Actions 云端运行及微信推送测试。"
+          }).encode()
+
+          try:
+              with urllib.request.urlopen(
+                  url, data=data, timeout=20
+              ) as response:
+                  result = json.load(response)
+          except Exception:
+              raise SystemExit("Push request failed")
+
+          if result.get("code") != 0:
+              raise SystemExit("ServerChan rejected request")
+
+          print("Push request accepted")
+          PY
