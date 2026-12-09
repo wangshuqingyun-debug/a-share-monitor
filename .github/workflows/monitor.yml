@@ -2,6 +2,14 @@ name: A Share Auto Monitor
 
 on:
   workflow_dispatch:
+  schedule:
+    - cron: '30,45 1 * * 1-5'
+    - cron: '0,15,30,45 2 * * 1-5'
+    - cron: '0,15,30 3 * * 1-5'
+    - cron: '0,15,30,45 5 * * 1-5'
+    - cron: '0,15,30,45 6 * * 1-5'
+    - cron: '0 7 * * 1-5'
+
 
 permissions:
   contents: read
@@ -156,7 +164,7 @@ jobs:
 
               report = [
                   "## A股自动监测 V1.0",
-                  "模式：手动测试",
+                  "模式：" + ("自动监测" if os.getenv("GITHUB_EVENT_NAME") == "schedule" else "手动测试"),
                   f"报告时间：{now:%Y-%m-%d %H:%M:%S}",
                   f"行情时间：{stamp:%Y-%m-%d %H:%M:%S}",
                   "数据源：新浪财经",
@@ -268,6 +276,13 @@ jobs:
               ])
               raise SystemExit("Monitor failed")
 
-          push("A股自动监测 V1.0：测试报告", report)
+          if os.getenv("GITHUB_EVENT_NAME") == "schedule":
+              print("Data age seconds:", round(age))
+              print("Fresh data:", fresh)
+              print("Alert count:", len(alerts))
+              print("Scheduled monitoring completed")
+          else:
+              push("A股自动监测 V1.1：测试报告", report)
+
           print("MONITOR TEST SUCCESS")
           PY
