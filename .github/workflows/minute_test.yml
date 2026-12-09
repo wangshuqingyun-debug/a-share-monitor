@@ -1,0 +1,142 @@
+name: A Share Minute Test
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  minute-test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+
+    steps:
+      - name: Install dependencies
+        run: |
+          python3 -m pip install akshare==1.20.74
+
+      - name: Minute data diagnosis
+        run: |
+          python3 - <<'PY'
+          import akshare as ak
+          import pandas as pd
+          import traceback
+          from datetime import datetime, timedelta
+          from zoneinfo import ZoneInfo
+
+          now = datetime.now(ZoneInfo("Asia/Shanghai"))
+          start = now - timedelta(days=7)
+
+          print("AKShare version:", ak.__version__)
+          print("Test time:", now)
+
+          def resolve(old_name):
+              info = ak.renamed_info(old_name)
+              if info and info.get("new_name"):
+                  name = info["new_name"]
+              else:
+                  name = old_name
+              print("API:", name)
+              return getattr(ak, name)
+
+          sources = [
+              ("Sina", lambda: resolve(
+                  "stock_zh_a_minute"
+              )(
+                  symbol="sh600330",
+                  period="5",
+                  adjust=""
+              )),
+              ("Eastmoney", lambda: resolve(
+                  "stock_zh_a_hist_min_em"
+              )(
+                  symbol="600330",
+                  period="5",
+                  adjust="",
+                  start_date=start.strftime(
+                      "%Y-%m-%d 09:30:00"
+                  ),
+                  end_date=now.strftime(
+                      "%Y-%m-%d %H:%M:%S"
+                  )
+              ))
+          ]
+
+          success = False
+
+          for source, fetch in sources:
+              try:
+                  print("Trying:", source)
+                  df = fetch()
+
+                  if df is None or len(df) < 3:
+                      raise ValueError("Insufficient data")
+
+                  df = df.rename(columns={
+                      "时间": "time",
+                      "day": "time",
+                      "日期": "time",
+                      "收盘": "close",
+                      "开盘": "open",
+                      "最高": "high",
+                      "最低": "low",
+                      "成交量": "volume"
+                  })
+
+                  df["time"] = pd.to_datetime(
+                      df["time"], errors="coerce"
+                  )
+                  df["close"] = pd.to_numeric(
+                      df["close"], errors="coerce"
+                  )
+                  df["volume"] = pd.to_numeric(
+                      df["volume"], errors="coerce"
+                  )
+
+                  df = df.dropna(
+                      subset=["time", "close", "volume"]
+                  ).sort_values("time")
+
+                  df = df.drop_duplicates("time")
+
+                  if len(df) < 3:
+                      raise ValueError("Insufficient valid data")
+
+                  latest = df.iloc[-1]
+
+                  print("SUCCESS: 天通股份 600330")
+                  print("Source:", source)
+                  print("Latest time:", latest["time"])
+                  print("Latest price:", latest["close"])
+                  print("Latest volume:", latest["volume"])
+
+                  print("Latest 10 bars:")
+                  print(df[
+                      ["time", "close", "volume"]
+                  ].tail(10).to_string(index=False))
+
+                  recent = df.tail(3)
+                  gaps = recent["time"].diff().dropna()
+
+                  if (gaps == pd.Timedelta(minutes=5)).all():
+                      previous = float(recent.iloc[0]["close"])
+                      current = float(latest["close"])
+                      if previous > 0:
+                          change = (current / previous - 1) * 100
+                          print("10min change:", round(change, 2), "%")
+                  else:
+                      print("10min change unavailable: time gap")
+
+                  success = True
+                  break
+
+              except Exception:
+                  print("FAILED:", source)
+                  traceback.print_exc()
+
+          if not success:
+              raise SystemExit("Minute data test failed")
+
+          print("MINUTE DATA TEST SUCCESS")
+          PY
