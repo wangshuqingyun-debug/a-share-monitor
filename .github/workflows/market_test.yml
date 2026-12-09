@@ -14,14 +14,15 @@ jobs:
     steps:
       - name: Install dependencies
         run: |
-          python3 -m pip install akshare
+          python3 -m pip install akshare==1.20.74
 
-      - name: Market data diagnosis
+      - name: Market data diagnosis V1.2
         run: |
           python3 - <<'PY'
           import akshare as ak
           import traceback
           import math
+          import pandas as pd
           from datetime import datetime, timedelta
           from zoneinfo import ZoneInfo
 
@@ -29,8 +30,19 @@ jobs:
           start = (now - timedelta(days=30)).strftime("%Y%m%d")
           end = now.strftime("%Y%m%d")
 
-          print("AKShare version:", getattr(ak, "__version__", "unknown"))
+          print("AKShare version:", ak.__version__)
           print("Test time:", now)
+
+          def resolve(old_name):
+              info = ak.renamed_info(old_name)
+
+              if info and info.get("new_name"):
+                  new_name = info["new_name"]
+              else:
+                  new_name = old_name
+
+              print("API:", new_name)
+              return getattr(ak, new_name)
 
           targets = [
               ("上证指数", "sh000001", "000001", "index"),
@@ -45,10 +57,12 @@ jobs:
 
               if kind == "index":
                   sources = [
-                      ("Sina", lambda: ak.stock_zh_index_daily(
-                          symbol=symbol
-                      )),
-                      ("Eastmoney", lambda: ak.index_zh_a_hist(
+                      ("Sina", lambda: resolve(
+                          "stock_zh_index_daily"
+                      )(symbol=symbol)),
+                      ("Eastmoney", lambda: resolve(
+                          "index_zh_a_hist"
+                      )(
                           symbol=code,
                           period="daily",
                           start_date=start,
@@ -57,15 +71,19 @@ jobs:
                   ]
               else:
                   sources = [
-                      ("Sina", lambda: ak.stock_zh_a_daily(
-                          symbol=symbol,
-                          adjust=""
-                      )),
-                      ("Eastmoney", lambda: ak.stock_zh_a_hist(
+                      ("Eastmoney", lambda: resolve(
+                          "stock_zh_a_hist"
+                      )(
                           symbol=code,
                           period="daily",
                           start_date=start,
                           end_date=end,
+                          adjust=""
+                      )),
+                      ("Sina", lambda: resolve(
+                          "stock_zh_a_daily"
+                      )(
+                          symbol=symbol,
                           adjust=""
                       ))
                   ]
@@ -83,7 +101,21 @@ jobs:
                           "收盘": "close"
                       })
 
+                      df["date"] = pd.to_datetime(df["date"])
+                      df["close"] = pd.to_numeric(
+                          df["close"], errors="coerce"
+                      )
+
+                      df = df.dropna(
+                          subset=["date", "close"]
+                      )
+
                       df = df.sort_values("date")
+                      df = df.drop_duplicates("date")
+
+                      if len(df) < 2:
+                          raise ValueError("Insufficient valid data")
+
                       latest = df.iloc[-1]
                       previous = df.iloc[-2]
 
