@@ -1,0 +1,120 @@
+name: A Share Market Test
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  market-test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+
+    steps:
+      - name: Install dependencies
+        run: |
+          python3 -m pip install akshare
+
+      - name: Market data and WeChat test
+        env:
+          SENDKEY: ${{ secrets.SERVERCHAN_SENDKEY }}
+        run: |
+          python3 - <<'PY'
+          import akshare as ak
+          import os
+          import json
+          import math
+          import urllib.parse
+          import urllib.request
+          from datetime import datetime
+          from zoneinfo import ZoneInfo
+
+          now = datetime.now(ZoneInfo("Asia/Shanghai"))
+          report = [
+              "## A股行情接口测试",
+              f"采集时间：{now:%Y-%m-%d %H:%M:%S}",
+              ""
+          ]
+          success = 0
+
+          targets = [
+              ("上证指数", "sh000001", "index"),
+              ("深证成指", "sz399001", "index"),
+              ("天通股份", "sh600330", "stock")
+          ]
+
+          for name, symbol, kind in targets:
+              try:
+                  if kind == "index":
+                      df = ak.stock_zh_index_daily(
+                          symbol=symbol
+                      )
+                  else:
+                      df = ak.stock_zh_a_daily(
+                          symbol=symbol,
+                          adjust=""
+                      )
+
+                  df = df.sort_values("date")
+                  latest = df.iloc[-1]
+                  previous = df.iloc[-2]
+
+                  price = float(latest["close"])
+                  prev = float(previous["close"])
+
+                  if not all(
+                      math.isfinite(x) and x > 0
+                      for x in (price, prev)
+                  ):
+                      raise ValueError("Invalid price")
+
+                  change = (price / prev - 1) * 100
+
+                  report.extend([
+                      f"### {name}",
+                      f"行情日期：{latest['date']}",
+                      f"价格或点位：{price:.2f}",
+                      f"涨跌幅：{change:+.2f}%",
+                      ""
+                  ])
+                  success += 1
+
+              except Exception as e:
+                  report.append(
+                      f"{name}：行情获取失败"
+                  )
+                  print(name, type(e).__name__)
+
+          report.append(
+              "说明：本次使用日线行情，"
+              "不代表实时分钟行情。"
+              "请核对行情日期。"
+          )
+
+          key = os.environ.get("SENDKEY", "")
+          if not key:
+              raise SystemExit("SendKey missing")
+
+          data = urllib.parse.urlencode({
+              "title": f"A股行情测试：{success}/3成功",
+              "desp": "\n\n".join(report)
+          }).encode()
+
+          try:
+              url = f"https://sctapi.ftqq.com/{key}.send"
+              with urllib.request.urlopen(
+                  url, data=data, timeout=20
+              ) as response:
+                  result = json.load(response)
+          except Exception:
+              raise SystemExit("Push request failed")
+
+          if result.get("code") != 0:
+              raise SystemExit("Push rejected")
+
+          print(f"Market data success: {success}/3")
+
+          if success != 3:
+              raise SystemExit("Market data incomplete")
+          PY
