@@ -3,16 +3,16 @@ name: A Share Auto Monitor
 on:
   workflow_dispatch:
   schedule:
-    - cron: '30,45 1 * * 1-5'
-    - cron: '0,15,30,45 2 * * 1-5'
-    - cron: '0,15,30 3 * * 1-5'
-    - cron: '0,15,30,45 5 * * 1-5'
-    - cron: '0,15,30,45 6 * * 1-5'
-    - cron: '0 7 * * 1-5'
-
+    # UTC (Beijing time minus 8 hours)
+    - cron: '37,52 1 * * 1-5'
+    - cron: '7,22,37,52 2 * * 1-5'
+    - cron: '7,22,37 3 * * 1-5'
+    - cron: '7,22,37,52 5 * * 1-5'
+    - cron: '7,22,37,52 6 * * 1-5'
+    - cron: '7 7 * * 1-5'
 
 permissions:
-  contents: read
+  contents: write
 
 concurrency:
   group: a-share-monitor
@@ -22,267 +22,360 @@ jobs:
   monitor:
     runs-on: ubuntu-latest
     timeout-minutes: 5
-
     steps:
       - name: Install dependencies
-        run: |
-          python3 -m pip install akshare==1.20.74
+        run: python3 -m pip install --disable-pip-version-check akshare==1.20.74
 
-      - name: Market monitoring and WeChat report
+      - name: Market monitoring and WeChat report V1.2
         env:
           SENDKEY: ${{ secrets.SERVERCHAN_SENDKEY }}
           HOLDING_CODE: ${{ secrets.HOLDING_CODE }}
           HOLDING_COST: ${{ secrets.HOLDING_COST }}
           HOLDING_SHARES: ${{ secrets.HOLDING_SHARES }}
           ACCOUNT_CASH: ${{ secrets.ACCOUNT_CASH }}
+          GH_TOKEN: ${{ github.token }}
         run: |
           python3 - <<'PY'
-          import akshare as ak
-          import pandas as pd
-          import os
-          import json
-          import math
-          import urllib.parse
-          import urllib.request
-          from datetime import datetime
+          import os, json, math, time, signal, base64, traceback, re
+          import urllib.request as ur
+          import urllib.error as ue
+          import urllib.parse as up
+          from datetime import datetime, timedelta, time as T, date
           from zoneinfo import ZoneInfo
+          import pandas as pd
+          import akshare as ak
 
-          now = datetime.now(ZoneInfo("Asia/Shanghai"))
+          TZ = ZoneInfo("Asia/Shanghai")
+          AUTO = os.getenv("GITHUB_EVENT_NAME") == "schedule"
+          CAP = 4
+          STATE = ".monitor-state.json"
+          CLOSED = [("01-01","01-03"),("02-15","02-23"),("04-04","04-06"),
+                    ("05-01","05-05"),("06-19","06-21"),("09-25","09-27"),("10-01","10-07")]
 
-          def push(title, report):
-              key = os.environ["SENDKEY"]
-              if not key:
-                  raise SystemExit("SendKey missing")
+          def now():
+              return datetime.now(TZ)
 
-              data = urllib.parse.urlencode({
-                  "title": title,
-                  "desp": "\n\n".join(report)
-              }).encode()
+          def log_error(stage, e):
+              msg = str(e)
+              for key in ("SENDKEY","GH_TOKEN","HOLDING_CODE","HOLDING_COST","HOLDING_SHARES","ACCOUNT_CASH"):
+                  v = os.getenv(key,"")
+                  if v:
+                      msg = msg.replace(v,"[masked]")
+              msg = re.sub(r"https?://\S+","[url]",msg)
+              loc = " > ".join(f"{x.name}:{x.lineno}" for x in traceback.extract_tb(e.__traceback__)[-4:])
+              print(f"{stage}: {type(e).__name__}: {msg[:350]} | {loc}", flush=True)
 
+          def alarm_handler(signum, frame):
+              raise TimeoutError("Data request exceeded 12 seconds")
+
+          def bounded(fn):
+              old = signal.signal(signal.SIGALRM,alarm_handler)
+              signal.alarm(12)
               try:
-                  url = f"https://sctapi.ftqq.com/{key}.send"
-                  with urllib.request.urlopen(
-                      url, data=data, timeout=20
-                  ) as response:
-                      result = json.load(response)
+                  return fn()
+              finally:
+                  signal.alarm(0)
+                  signal.signal(signal.SIGALRM,old)
+
+          def api(*names):
+              for name in names:
+                  try:
+                      f = getattr(ak,name)
+                      if callable(f):
+                          return f
+                  except AttributeError:
+                      pass
+                  try:
+                      info = ak.renamed_info(name)
+                      if isinstance(info,dict) and info.get("new_name"):
+                          return getattr(ak,info["new_name"])
+                  except (AttributeError,KeyError,TypeError):
+                      pass
+              raise AttributeError("No compatible API: "+", ".join(names))
+
+          def trading_day(d):
+              if d.weekday() >= 5:
+                  return False
+              if d.year == 2026:
+                  return not any(a <= d.strftime("%m-%d") <= b for a,b in CLOSED)
+              df = bounded(lambda: api("tool_trade_date_hist_sina")())
+              ds = pd.to_datetime(df["trade_date"],errors="coerce").dropna().dt.date
+              if ds.empty or max(ds) < d:
+                  raise ValueError("Trading calendar does not cover today")
+              return d in set(ds)
+
+          def session(t, grace=False):
+              h = t.time()
+              if T(9,35) <= h <= (T(11,40) if grace else T(11,30)):
+                  return "AM"
+              if T(13,5) <= h <= (T(15,10) if grace else T(15,0)):
+                  return "PM"
+              return None
+
+          def normalize(raw, at):
+              if raw is None or raw.empty:
+                  raise ValueError("Empty data")
+              df = raw.rename(columns={"day":"time","时间":"time","日期":"time",
+                                       "收盘":"close","成交量":"volume"}).copy()
+              if not {"time","close","volume"} <= set(df):
+                  raise ValueError("Missing time/close/volume columns")
+              df = df[["time","close","volume"]].copy()
+              ts = pd.to_datetime(df["time"],errors="coerce")
+              df["time"] = ts.dt.tz_localize(TZ) if ts.dt.tz is None else ts.dt.tz_convert(TZ)
+              for c in ("close","volume"):
+                  df[c] = pd.to_numeric(df[c],errors="coerce")
+              df = df.dropna()
+              df = df[df.close.map(math.isfinite) & df.volume.map(math.isfinite)]
+              df = df[(df.close>0)&(df.volume>=0)&(df.time<=at)]
+              # End-labeled 5-minute bars only. Remove future/unfinished bars.
+              df = df[df.time.map(lambda t: t.minute%5==0 and t.second==0 and session(t) is not None)]
+              df = df.sort_values("time").drop_duplicates("time",keep="last")
+              if df.empty:
+                  raise ValueError("No valid completed bars")
+              return df
+
+          def fresh(df,at):
+              s = df.iloc[-1].time
+              age = (at-s.to_pydatetime()).total_seconds()
+              return s.date()==at.date() and 0<=age<=600 and session(s)==session(at,True)
+
+          def fetch(label,symbol,code,index):
+              def sina():
+                  return api("stock_zh_a_hist_min_sina","stock_zh_a_minute")(symbol=symbol,period="5",adjust="")
+              def em():
+                  at=now()
+                  kw=dict(symbol=code,period="5",start_date=(at-timedelta(days=7)).strftime("%Y-%m-%d 09:30:00"),
+                          end_date=at.strftime("%Y-%m-%d %H:%M:%S"))
+                  if index:
+                      return api("index_zh_a_hist_min_em","index_zh_hist_min_em")(**kw)
+                  return api("stock_zh_a_hist_min_em")(adjust="",**kw)
+              best=(None,None)
+              for source,fn in [("Sina",sina),("Eastmoney",em)]:
+                  for attempt in (1,2):
+                      try:
+                          raw=bounded(fn)
+                          at=now()
+                          df=normalize(raw,at)
+                          stamp=df.iloc[-1].time
+                          print(f"{label} {source}: rows={len(df)} latest={stamp} age={round((at-stamp.to_pydatetime()).total_seconds())}s")
+                          if best[0] is None or stamp>best[0].iloc[-1].time:
+                              best=(df,source)
+                          if not AUTO or fresh(df,at):
+                              return df,source
+                          print(f"{label}: stale; try backup")
+                          break
+                      except Exception as e:
+                          log_error(f"{label} {source} attempt {attempt}",e)
+                          if attempt==1:
+                              time.sleep(1)
+              return best
+
+          def metrics(df):
+              last=df.iloc[-1]
+              stamp=last.time
+              sub=df[df.time.map(lambda t:t.date()==stamp.date() and session(t)==session(stamp))]
+              def continuous(n):
+                  x=sub.tail(n)
+                  return x if len(x)==n and (x.time.diff().dropna()==pd.Timedelta(minutes=5)).all() else None
+              a,b=continuous(3),continuous(6)
+              price=float(last.close)
+              change=None if a is None else (price/float(a.iloc[0].close)-1)*100
+              ratio=direction=None
+              if b is not None:
+                  avg=float(b.iloc[:-1].volume.mean())
+                  if avg>0:
+                      ratio=float(last.volume)/avg
+                      prev=float(b.iloc[-2].close)
+                      direction="上涨" if price>prev else "下跌" if price<prev else "平盘"
+              return stamp,price,change,ratio,direction
+
+          def pct(x):
+              return "暂无连续数据" if x is None else f"{x:+.2f}%"
+
+          def gh(method,path,body=None):
+              req=ur.Request("https://api.github.com/repos/"+os.environ["GITHUB_REPOSITORY"]+path,
+                  data=None if body is None else json.dumps(body).encode(),method=method,
+                  headers={"Authorization":"Bearer "+os.environ["GH_TOKEN"],
+                           "Accept":"application/vnd.github+json","Content-Type":"application/json",
+                           "X-GitHub-Api-Version":"2022-11-28"})
+              with ur.urlopen(req,timeout=15) as r:
+                  return json.load(r)
+
+          def reserve(kind,bar=""):
+              # Commit state BEFORE sending, including failed/ambiguous delivery attempts.
+              at=now()
+              day=at.date().isoformat()
+              if os.environ["GITHUB_REF_NAME"]!="main":
+                  raise ValueError("Run from main only")
+              path="/contents/"+STATE
+              sha=None
+              try:
+                  obj=gh("GET",path+"?ref=main")
+                  sha=obj["sha"]
+                  s=json.loads(base64.b64decode(obj["content"]))
+                  if (not isinstance(s,dict) or type(s.get("count")) is not int
+                      or not 0<=s["count"]<=CAP or type(s.get("last")) not in (int,float)
+                      or not math.isfinite(s["last"]) or type(s.get("closed")) is not bool
+                      or not isinstance(s.get("bar"),str) or not isinstance(s.get("date"),str)
+                      or date.fromisoformat(s["date"])>at.date()):
+                      raise ValueError("Invalid persistent notification state")
+              except ue.HTTPError as e:
+                  if e.code!=404:
+                      raise
+                  s={}
+              if s.get("date")!=day:
+                  s={"date":day,"count":0,"last":0,"bar":"","closed":False}
+              if s["count"]>=CAP:
+                  print("PUSH SKIPPED: daily cap")
+                  return False
+              if kind=="close" and s["closed"]:
+                  print("PUSH SKIPPED: closing report already reserved")
+                  return False
+              if kind in ("alert","fault"):
+                  if s["count"]>=3:
+                      print("PUSH SKIPPED: reserve closing/manual slot")
+                      return False
+                  if at.timestamp()-s["last"]<1800 or (bar and bar==s["bar"]):
+                      print("PUSH SKIPPED: cooldown or duplicate bar")
+                      return False
+              s["count"]+=1
+              s["last"]=at.timestamp()
+              if kind=="alert" and bar:
+                  s["bar"]=bar
+              if kind=="close":
+                  s["closed"]=True
+              body={"message":"chore: reserve monitor notification","branch":"main",
+                    "content":base64.b64encode(json.dumps(s).encode()).decode()}
+              if sha:
+                  body["sha"]=sha
+              gh("PUT",path,body)
+              print(f"Notification reserved: {s['count']}/{CAP}")
+              return True
+
+          def push(kind,title,report,bar=""):
+              key=os.environ.get("SENDKEY","").strip()
+              if not key:
+                  raise ValueError("Missing SendKey")
+              if not reserve(kind,bar):
+                  return
+              try:
+                  req=ur.Request("https://sctapi.ftqq.com/"+up.quote(key,safe="")+".send",
+                      data=up.urlencode({"title":title,"desp":"\n\n".join(report)}).encode(),method="POST")
+                  with ur.urlopen(req,timeout=20) as r:
+                      result=json.load(r)
+                  if result.get("code")!=0:
+                      raise ValueError("ServerChan rejected request")
               except Exception:
-                  raise SystemExit("Push request failed")
-
-              if result.get("code") != 0:
-                  raise SystemExit("Push rejected")
-
+                  raise RuntimeError("Push failed or uncertain; slot retained") from None
               print("WeChat push accepted")
 
-          try:
-              code = os.environ["HOLDING_CODE"].strip()
-              cost = float(os.environ["HOLDING_COST"])
-              shares = int(os.environ["HOLDING_SHARES"])
-              cash = float(os.environ["ACCOUNT_CASH"])
-
-              if len(code) != 6 or not code.isdigit():
-                  raise ValueError("Invalid stock code")
-
-              if not all(
-                  math.isfinite(x) for x in (cost, cash)
-              ):
-                  raise ValueError("Invalid configuration")
-
-              if cost <= 0 or shares <= 0 or cash < 0:
-                  raise ValueError("Invalid configuration")
-
-              prefix = "sh" if code.startswith("6") else "sz"
-              symbol = prefix + code
-
+          def main():
+              start=now()
+              print("V1.2", "scheduled" if AUTO else "manual", start.isoformat(),
+                    "AKShare:",getattr(ak,"__version__","unknown"))
+              if AUTO:
+                  if not session(start,True):
+                      print("SKIP: outside market session")
+                      return
+                  if not trading_day(start.date()):
+                      print("SKIP: non-trading day")
+                      return
+              code=os.environ["HOLDING_CODE"].strip()
+              cost=float(os.environ["HOLDING_COST"])
+              shares=int(os.environ["HOLDING_SHARES"])
+              cash=float(os.environ["ACCOUNT_CASH"])
+              if not re.fullmatch(r"(60|00)\d{4}",code):
+                  raise ValueError("Invalid main-board holding code")
+              if not (math.isfinite(cost) and math.isfinite(cash) and cost>0 and shares>0 and cash>=0):
+                  raise ValueError("Invalid holding configuration")
               print("Configuration validated")
-
-              df = ak.stock_zh_a_hist_min_sina(
-                  symbol=symbol,
-                  period="5",
-                  adjust=""
-              )
-
-              df = df.rename(columns={
-                  "day": "time",
-                  "时间": "time",
-                  "收盘": "close",
-                  "成交量": "volume"
-              })
-
-              df["time"] = pd.to_datetime(
-                  df["time"], errors="coerce"
-              )
-
-              for col in ["close", "volume"]:
-                  df[col] = pd.to_numeric(
-                      df[col], errors="coerce"
-                  )
-
-              df = df.dropna(
-                  subset=["time", "close", "volume"]
-              ).sort_values("time")
-
-              df = df.drop_duplicates("time")
-
-              if len(df) < 6:
-                  raise ValueError("Insufficient data")
-
-              latest = df.iloc[-1]
-              price = float(latest["close"])
-              volume = float(latest["volume"])
-              stamp = latest["time"]
-
-              if not math.isfinite(price) or price <= 0:
-                  raise ValueError("Invalid price")
-
-              if not math.isfinite(volume) or volume < 0:
-                  raise ValueError("Invalid volume")
-
-              if stamp.tzinfo is None:
-                  stamp = stamp.tz_localize("Asia/Shanghai")
-              else:
-                  stamp = stamp.tz_convert("Asia/Shanghai")
-
-              age = (now - stamp.to_pydatetime()).total_seconds()
-
-              if age < -60:
-                  raise ValueError("Future data timestamp")
-
-              fresh = 0 <= age <= 600
-
-              today = df[
-                  df["time"].dt.date == latest["time"].date()
-              ]
-
-              market_value = price * shares
-              total_cost = cost * shares
-              profit = market_value - total_cost
-              profit_pct = (price / cost - 1) * 100
-              assets = market_value + cash
-              position = market_value / assets * 100
-
-              alerts = []
-
-              report = [
-                  "## A股自动监测 V1.0",
-                  "模式：" + ("自动监测" if os.getenv("GITHUB_EVENT_NAME") == "schedule" else "手动测试"),
-                  f"报告时间：{now:%Y-%m-%d %H:%M:%S}",
-                  f"行情时间：{stamp:%Y-%m-%d %H:%M:%S}",
-                  "数据源：新浪财经",
-                  "周期：5分钟K线",
-                  "## 持仓监测",
-                  f"股票代码：{code}",
-                  f"最新行情价格：{price:.2f}元",
-                  f"持仓数量：{shares}股",
-                  f"持仓成本：{cost:.3f}元",
-                  f"持仓市值：{market_value:.2f}元",
-                  f"浮动盈亏：{profit:+.2f}元",
-                  f"持仓收益率：{profit_pct:+.2f}%",
-                  f"可用资金：{cash:.2f}元",
-                  f"估算总资产：{assets:.2f}元",
-                  f"估算仓位：{position:.2f}%",
-                  "## 量价监测"
-              ]
-
-              change10 = None
-              recent = today.tail(3)
-
-              if len(recent) == 3:
-                  gaps = recent["time"].diff().dropna()
-
-                  if (gaps == pd.Timedelta(minutes=5)).all():
-                      previous = float(recent.iloc[0]["close"])
-
-                      if previous > 0:
-                          change10 = (price / previous - 1) * 100
-
-              if change10 is not None:
-                  report.append(
-                      f"10分钟涨跌幅：{change10:+.2f}%"
-                  )
-
-                  if change10 >= 1.5:
-                      alerts.append("10分钟快速上涨")
-                  elif change10 <= -1.5:
-                      alerts.append("10分钟快速下跌")
-              else:
-                  report.append("10分钟涨跌幅：暂无连续数据")
-
-              recent6 = today.tail(6)
-
-              if len(recent6) == 6:
-                  gaps = recent6["time"].diff().dropna()
-
-                  if (gaps == pd.Timedelta(minutes=5)).all():
-                      avg_volume = float(
-                          recent6.iloc[:-1]["volume"].mean()
-                      )
-
-                      if avg_volume > 0:
-                          ratio = volume / avg_volume
-
-                          report.append(
-                              f"成交量放大倍数：{ratio:.2f}"
-                          )
-
-                          if ratio >= 2.5:
-                              prev_price = float(
-                                  recent6.iloc[-2]["close"]
-                              )
-
-                              if price < prev_price:
-                                  alerts.append("放量下跌")
-                              elif price > prev_price:
-                                  alerts.append("放量上涨")
-                              else:
-                                  alerts.append("成交量异动")
-
-              for threshold in [8, 5, 3]:
-                  if profit_pct <= -threshold:
-                      alerts.append(
-                          f"持仓亏损达到{threshold}%"
-                      )
-                      break
-
-              for threshold in [10, 5, 3]:
-                  if profit_pct >= threshold:
-                      alerts.append(
-                          f"持仓盈利达到{threshold}%"
-                      )
-                      break
-
+              sym=("sh" if code.startswith("6") else "sz")+code
+              targets=[("持仓",sym,code,False),("上证指数","sh000001","000001",True),
+                       ("深证成指","sz399001","399001",True)]
+              got={label:fetch(label,s,c,i) for label,s,c,i in targets}
+              at=now()
+              if AUTO and (not session(at,True) or at.date()!=start.date()):
+                  print("SKIP: session ended during requests")
+                  return
+              report=["## A股自动看盘 V1.2",
+                      "模式："+("自动监测" if AUTO else "手动测试"),
+                      "报告时间："+at.strftime("%Y-%m-%d %H:%M:%S"),
+                      "5分钟已结束K线；以下为规则分析，不是买卖指令。"]
+              info,missing,alerts={},[],[]
+              for label,(df,source) in got.items():
+                  if df is None:
+                      missing.append(label)
+                      report.append(label+"：行情获取失败")
+                      continue
+                  stamp,price,ch,ratio,direction=metrics(df)
+                  ok=fresh(df,at)
+                  info[label]=(stamp,price,ch,ratio,direction,ok)
+                  report.extend([f"### {label}"+(f" {code}" if label=="持仓" else ""),
+                      f"{source} | {stamp:%Y-%m-%d %H:%M} | "+("时效检查通过" if ok else "历史/延迟行情"),
+                      f"价格或点位：{price:.2f}；10分钟涨跌幅：{pct(ch)}"])
+                  if not ok:
+                      missing.append(label)
+                  if ok and label!="持仓" and ch is not None and abs(ch)>=0.5:
+                      alerts.append(f"{label}10分钟异动 {pct(ch)}")
+              h=info.get("持仓")
+              if h:
+                  stamp,price,ch,ratio,direction,ok=h
+                  value=price*shares
+                  pnl=(price-cost)*shares
+                  gain=(price/cost-1)*100
+                  assets=value+cash
+                  report.extend(["## 持仓估算",
+                      f"成本：{cost:.3f}元 × {shares}股；市值：{value:.2f}元",
+                      f"浮动盈亏：{pnl:+.2f}元（{gain:+.2f}%）",
+                      f"现金：{cash:.2f}元；估算总资产：{assets:.2f}元；仓位：{value/assets*100:.2f}%",
+                      "未计额外费用或其他资产；以券商为准。",
+                      "成交量倍数："+("暂无连续数据" if ratio is None else f"{ratio:.2f}倍")])
+                  if ok:
+                      if ch is not None and abs(ch)>=1.5:
+                          alerts.append("持仓10分钟快速"+("上涨" if ch>0 else "下跌"))
+                      if ratio is not None and ratio>=2.5:
+                          alerts.append("持仓放量"+direction)
+                      for n in (8,5,3):
+                          if gain<=-n:
+                              alerts.append(f"持仓累计亏损达到{n}%")
+                              break
+                      for n in (10,5,3):
+                          if gain>=n:
+                              alerts.append(f"持仓累计盈利达到{n}%")
+                              break
+                  if ok and ch is not None:
+                      for label in ("上证指数","深证成指"):
+                          o=info.get(label)
+                          if o and o[5] and o[0]==stamp and o[2] is not None:
+                              report.append(f"持仓相对{label}10分钟强弱：{ch-o[2]:+.2f}个百分点")
               report.append("## 监测结论")
-
-              if not fresh:
-                  report.append(
-                      "当前为历史或非实时行情，"
-                      "以下仅为回顾性分析，不是实时预警。"
-                  )
-
-              if alerts:
-                  report.extend(alerts)
+              report.extend(alerts or ["未触发有效数据对应的初始预警规则。"])
+              if missing:
+                  report.append("以下对象缺失或延迟，未据此发出实时行情预警："+"、".join(missing))
+              print("Fresh objects:",3-len(missing),"/3; Alert count:",len(alerts))
+              if not AUTO:
+                  push("manual","A股自动看盘 V1.2：测试报告",report)
+              elif T(15,0)<=at.time()<=T(15,10):
+                  if h and h[5] and h[0].time()==T(15,0):
+                      push("close","A股看盘 V1.2：收盘报告",report)
+                  else:
+                      push("fault","A股看盘：收盘行情未确认",report)
+              elif alerts:
+                  bar=max(o[0] for o in info.values() if o[5]).isoformat()
+                  push("alert","A股异动预警："+alerts[0],report,bar)
+              elif missing:
+                  push("fault","A股看盘：行情缺失或延迟",report)
               else:
-                  report.append("未触发已启用的异动规则")
+                  print("No alert; no push")
+              if all(df is None for df,_ in got.values()):
+                  raise RuntimeError("All market sources failed")
+              print("MONITOR V1.2 COMPLETED")
 
-              report.append(
-                  "说明：估算资产仅包含当前持仓及配置现金，"
-                  "未计额外费用。预警不是买卖指令。"
-              )
-
-          except Exception as e:
-              print("Monitor failed:", type(e).__name__)
-              push("A股监测：数据或配置异常", [
-                  f"错误类型：{type(e).__name__}",
-                  "请检查GitHub运行日志。"
-              ])
-              raise SystemExit("Monitor failed")
-
-          if os.getenv("GITHUB_EVENT_NAME") == "schedule":
-              print("Data age seconds:", round(age))
-              print("Fresh data:", fresh)
-              print("Alert count:", len(alerts))
-              print("Scheduled monitoring completed")
-          else:
-              push("A股自动监测 V1.1：测试报告", report)
-
-          print("MONITOR TEST SUCCESS")
+          if __name__=="__main__":
+              try:
+                  main()
+              except Exception as e:
+                  log_error("Monitor failed",e)
+                  # No outer automatic retry/push: a send slot may already be reserved.
+                  raise SystemExit(1)
           PY
