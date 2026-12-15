@@ -2,6 +2,15 @@ name: A Share Auto Monitor
 
 on:
   workflow_dispatch:
+    inputs:
+      mode:
+        description: 'dry_run (不发送) / test_push (实际推送，计入当日限额)'
+        required: true
+        type: choice
+        default: dry_run
+        options:
+          - dry_run
+          - test_push
   schedule:
     # UTC (Beijing time minus 8 hours)
     - cron: '37,52 1 * * 1-5'
@@ -9,10 +18,16 @@ on:
     - cron: '7,22,37 3 * * 1-5'
     - cron: '7,22,37,52 5 * * 1-5'
     - cron: '7,22,37,52 6 * * 1-5'
-    - cron: '7 7 * * 1-5'
+    # 收盘初次检查及补偿检查 (15:07/22/52、16:22、17:22、18:22、19:22/42 北京时间)
+    - cron: '7,22,52 7 * * 1-5'
+    - cron: '22 8,9,10 * * 1-5'
+    - cron: '22,42 11 * * 1-5'
+    # 20:22 北京时间：只审计，不额外发送微信
+    - cron: '22 12 * * 1-5'
 
 permissions:
   contents: write
+  actions: read
 
 concurrency:
   group: a-share-monitor
@@ -21,12 +36,12 @@ concurrency:
 jobs:
   monitor:
     runs-on: ubuntu-latest
-    timeout-minutes: 5
+    timeout-minutes: 8
     steps:
       - name: Install dependencies
         run: python3 -m pip install --disable-pip-version-check akshare==1.20.74
 
-      - name: Market monitoring and WeChat report V1.2
+      - name: Market monitoring and WeChat report V1.3
         env:
           SENDKEY: ${{ secrets.SERVERCHAN_SENDKEY }}
           HOLDING_CODE: ${{ secrets.HOLDING_CODE }}
@@ -34,6 +49,7 @@ jobs:
           HOLDING_SHARES: ${{ secrets.HOLDING_SHARES }}
           ACCOUNT_CASH: ${{ secrets.ACCOUNT_CASH }}
           GH_TOKEN: ${{ github.token }}
+          MANUAL_MODE: ${{ inputs.mode }}
         run: |
           python3 - <<'PY'
           import os, json, math, time, signal, base64, traceback, re
@@ -47,7 +63,11 @@ jobs:
 
           TZ = ZoneInfo("Asia/Shanghai")
           AUTO = os.getenv("GITHUB_EVENT_NAME") == "schedule"
+          MANUAL_MODE = os.getenv("MANUAL_MODE") or "dry_run"
           CAP = 4
+          CLOSE_START, CLOSE_END = T(15,0), T(20,0)
+          RESULT = {"mode":"unknown","decision":"STARTED","data":"not_checked","alerts":"NA","delivery":"not_attempted"}
+          ALLOWED_STATUS = ("not_attempted","reserved","accepted","rejected","unknown","legacy_reserved_unknown")
           STATE = ".monitor-state.json"
           CLOSED = [("01-01","01-03"),("02-15","02-23"),("04-04","04-06"),
                     ("05-01","05-05"),("06-19","06-21"),("09-25","09-27"),("10-01","10-07")]
@@ -112,6 +132,35 @@ jobs:
                   return "PM"
               return None
 
+          def mode_at(t, auto=AUTO):
+              if not auto:
+                  return "test_push" if MANUAL_MODE=="test_push" else "dry_run"
+              if CLOSE_START <= t.time() < CLOSE_END:
+                  return "close"
+              if t.time() >= CLOSE_END:
+                  return "audit"
+              if session(t,True):
+                  return "intraday"
+              return "skip"
+
+          def close_bar(df,at):
+              s = df.iloc[-1].time
+              return s.date()==at.date() and s.time()==T(15,0) and s <= at
+
+          def summary():
+              # Only operational metadata: no holding, account, or secret values.
+              path=os.getenv("GITHUB_STEP_SUMMARY")
+              if not path:
+                  return
+              try:
+                  with open(path,"a",encoding="utf-8") as f:
+                      f.write("## A股自动看盘 V1.3 运行审计\n\n")
+                      f.write("| 项目 | 状态 |\n|---|---|\n")
+                      for k,v in RESULT.items():
+                          f.write(f"| {k} | {v} |\n")
+              except OSError as e:
+                  log_error("Write summary",e)
+
           def normalize(raw, at):
               if raw is None or raw.empty:
                   raise ValueError("Empty data")
@@ -139,7 +188,10 @@ jobs:
               age = (at-s.to_pydatetime()).total_seconds()
               return s.date()==at.date() and 0<=age<=600 and session(s)==session(at,True)
 
-          def fetch(label,symbol,code,index):
+          def valid(df,at,closing=False):
+              return close_bar(df,at) if closing else fresh(df,at)
+
+          def fetch(label,symbol,code,index,closing=False):
               def sina():
                   return api("stock_zh_a_hist_min_sina","stock_zh_a_minute")(symbol=symbol,period="5",adjust="")
               def em():
@@ -160,7 +212,7 @@ jobs:
                           print(f"{label} {source}: rows={len(df)} latest={stamp} age={round((at-stamp.to_pydatetime()).total_seconds())}s")
                           if best[0] is None or stamp>best[0].iloc[-1].time:
                               best=(df,source)
-                          if not AUTO or fresh(df,at):
+                          if valid(df,at,closing) or (not AUTO and not closing):
                               return df,source
                           print(f"{label}: stale; try backup")
                           break
@@ -201,12 +253,8 @@ jobs:
               with ur.urlopen(req,timeout=15) as r:
                   return json.load(r)
 
-          def reserve(kind,bar=""):
-              # Commit state BEFORE sending, including failed/ambiguous delivery attempts.
-              at=now()
+          def read_state(at):
               day=at.date().isoformat()
-              if os.environ["GITHUB_REF_NAME"]!="main":
-                  raise ValueError("Run from main only")
               path="/contents/"+STATE
               sha=None
               try:
@@ -225,61 +273,180 @@ jobs:
                   s={}
               if s.get("date")!=day:
                   s={"date":day,"count":0,"last":0,"bar":"","closed":False}
+              # V1.2 legacy close reservation cannot prove actual end-user delivery.
+              s.setdefault("close_status","legacy_reserved_unknown" if s["closed"] else "not_attempted")
+              s.setdefault("close_attempts",1 if s["closed"] else 0)
+              s.setdefault("last_status","legacy_reserved_unknown" if s["count"] else "not_attempted")
+              s.setdefault("last_kind","legacy" if s["count"] else "")
+              if (s["close_status"] not in ALLOWED_STATUS or s["last_status"] not in ALLOWED_STATUS
+                  or type(s["close_attempts"]) is not int
+                  or not 0<=s["close_attempts"]<=s["count"]):
+                  raise ValueError("Invalid V1.3 notification state")
+              return s,sha
+
+          def write_state(s,sha,message):
+              if os.environ["GITHUB_REF_NAME"]!="main":
+                  raise ValueError("Run from main only")
+              body={"message":message,"branch":"main",
+                    "content":base64.b64encode(json.dumps(s).encode()).decode()}
+              if sha:
+                  body["sha"]=sha
+              obj=gh("PUT","/contents/"+STATE,body)
+              return obj["content"]["sha"]
+
+          def close_blocked(s,at):
+              if s["closed"]:
+                  return "already_reserved_or_accepted"
               if s["count"]>=CAP:
+                  return "daily_cap"
+              if s["close_attempts"]>=2:
+                  return "close_attempt_limit"
+              if s["close_status"]=="rejected" and at.timestamp()-s.get("last_close",0)<1800:
+                  return "close_rejection_cooldown"
+              return ""
+
+          def reserve(kind,bar=""):
+              # Reservation is persisted BEFORE requesting ServerChan. Count attempts, not receipts.
+              at=now()
+              s,sha=read_state(at)
+              if s["count"]>=CAP:
+                  RESULT["decision"]="SKIP_daily_cap"
                   print("PUSH SKIPPED: daily cap")
-                  return False
-              if kind=="close" and s["closed"]:
-                  print("PUSH SKIPPED: closing report already reserved")
-                  return False
-              if kind in ("alert","fault"):
-                  if s["count"]>=3:
-                      print("PUSH SKIPPED: reserve closing/manual slot")
-                      return False
-                  if at.timestamp()-s["last"]<1800 or (bar and bar==s["bar"]):
+                  return None
+              if kind=="close":
+                  reason=close_blocked(s,at)
+                  if reason:
+                      RESULT["decision"]="SKIP_"+reason
+                      print("PUSH SKIPPED:",reason)
+                      return None
+              if kind in ("alert","fault","test_push"):
+                  if s["count"]>=3 and not s["closed"]:
+                      RESULT["decision"]="SKIP_reserve_closing_slot"
+                      print("PUSH SKIPPED: reserve closing slot")
+                      return None
+                  if kind!="test_push" and (at.timestamp()-s["last"]<1800 or (bar and bar==s["bar"])):
+                      RESULT["decision"]="SKIP_cooldown_or_duplicate_bar"
                       print("PUSH SKIPPED: cooldown or duplicate bar")
-                      return False
+                      return None
               s["count"]+=1
               s["last"]=at.timestamp()
+              s["last_kind"]=kind
+              s["last_status"]="reserved"
+              s["last_run"]=os.getenv("GITHUB_RUN_ID","unknown")
               if kind=="alert" and bar:
                   s["bar"]=bar
               if kind=="close":
                   s["closed"]=True
-              body={"message":"chore: reserve monitor notification","branch":"main",
-                    "content":base64.b64encode(json.dumps(s).encode()).decode()}
-              if sha:
-                  body["sha"]=sha
-              gh("PUT",path,body)
+                  s["close_attempts"]+=1
+                  s["last_close"]=at.timestamp()
+                  s["close_status"]="reserved"
+                  s["close_data_coverage"]=RESULT.get("data","unknown")
+              sha=write_state(s,sha,"chore: reserve monitor notification")
               print(f"Notification reserved: {s['count']}/{CAP}")
-              return True
+              RESULT["delivery"]="reserved"
+              return s,sha
+
+          def finish_push(s,sha,kind,status):
+              s["last_status"]=status
+              if kind=="close":
+                  s["close_status"]=status
+                  # Explicit API rejection is the only automatic retryable outcome.
+                  # Unknown, reserved and accepted must never be automatically resent.
+                  s["closed"]=status!="rejected"
+              RESULT["delivery"]=status
+              RESULT["wechat_terminal_delivery"]="unknown"
+              RESULT["decision"]="PUSH_"+status.upper()
+              if status=="accepted":
+                  print("ServerChan accepted; WeChat end-user delivery unknown")
+              elif status=="rejected":
+                  print("ServerChan explicitly rejected the request")
+              else:
+                  print("Push delivery unknown; no automatic resend")
+              # On failure to record outcome the persisted pre-send reservation is safe.
+              RESULT["outcome_recorded"]="no"
+              write_state(s,sha,"chore: record monitor notification outcome")
+              RESULT["outcome_recorded"]="yes"
 
           def push(kind,title,report,bar=""):
               key=os.environ.get("SENDKEY","").strip()
               if not key:
                   raise ValueError("Missing SendKey")
-              if not reserve(kind,bar):
+              reservation=reserve(kind,bar)
+              if reservation is None:
                   return
+              s,sha=reservation
+              status="unknown"
               try:
                   req=ur.Request("https://sctapi.ftqq.com/"+up.quote(key,safe="")+".send",
                       data=up.urlencode({"title":title,"desp":"\n\n".join(report)}).encode(),method="POST")
                   with ur.urlopen(req,timeout=20) as r:
                       result=json.load(r)
-                  if result.get("code")!=0:
-                      raise ValueError("ServerChan rejected request")
+                  code=result.get("code")
+                  if type(code) is int:
+                      status="accepted" if code==0 else "rejected"
               except Exception:
-                  raise RuntimeError("Push failed or uncertain; slot retained") from None
-              print("WeChat push accepted")
+                  # A timeout or malformed response does not prove non-delivery.
+                  pass
+              finish_push(s,sha,kind,status)
+              if status!="accepted":
+                  raise RuntimeError("Push "+status+"; see persisted status")
+
+          def audit(at):
+              RESULT["decision"]="DAILY_AUDIT"
+              s,_=read_state(at)
+              RESULT["close_status"]=s["close_status"]
+              RESULT["close_data_coverage"]=s.get("close_data_coverage","unknown")
+              RESULT["notification_attempts"]=str(s["count"])+"/"+str(CAP)
+              RESULT["last_api_outcome"]=s["last_status"]
+              RESULT["wechat_terminal_delivery"]="unknown"
+              try:
+                  begin=at.replace(hour=0,minute=0,second=0,microsecond=0)
+                  from datetime import timezone
+                  lo=begin.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+                  hi=(begin+timedelta(days=1)).astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+                  query=up.urlencode({"event":"schedule","created":lo+".."+hi,"per_page":100})
+                  data=gh("GET","/actions/workflows/monitor.yml/runs?"+query)
+                  runs=data.get("workflow_runs",[])
+                  RESULT["scheduled_run_records"]=str(data.get("total_count",len(runs)))
+                  RESULT["configured_checks_per_weekday"]="26 (includes audit)"
+                  RESULT["completed_run_records"]=sum(r.get("status")=="completed" for r in runs)
+                  RESULT["failed_run_records"]=sum(r.get("conclusion") in ("failure","timed_out","cancelled") for r in runs)
+                  RESULT["audit_note"]="Run records are not equivalent to successful market checks or WeChat delivery."
+              except Exception as e:
+                  log_error("Workflow audit",e)
+                  RESULT["scheduled_run_records"]="unavailable"
+              print("DAILY AUDIT:",json.dumps(RESULT,ensure_ascii=False))
+              if s["close_status"]!="accepted":
+                  print("WARNING: no confirmed ServerChan acceptance of today's closing report")
+                  RESULT["decision"]="DAILY_AUDIT_CLOSE_NOT_CONFIRMED"
+                  raise RuntimeError("Daily audit: today's closing report lacks confirmed API acceptance")
 
           def main():
               start=now()
-              print("V1.2", "scheduled" if AUTO else "manual", start.isoformat(),
-                    "AKShare:",getattr(ak,"__version__","unknown"))
+              mode=mode_at(start)
+              RESULT.update(mode=mode,started_at=start.isoformat())
+              print("V1.3", mode, start.isoformat(),"AKShare:",getattr(ak,"__version__","unknown"))
               if AUTO:
-                  if not session(start,True):
+                  if mode=="skip":
+                      RESULT["decision"]="SKIP_OUTSIDE_SESSION"
                       print("SKIP: outside market session")
                       return
                   if not trading_day(start.date()):
+                      RESULT["decision"]="SKIP_NON_TRADING_DAY"
                       print("SKIP: non-trading day")
                       return
+                  if mode=="audit":
+                      audit(start)
+                      return
+                  if mode=="close":
+                      state,_=read_state(start)
+                      RESULT["close_status"]=state["close_status"]
+                      reason=close_blocked(state,start)
+                      if reason:
+                          RESULT["decision"]="SKIP_"+reason
+                          print("Closing compensation skipped:",reason)
+                          return
+              closing=mode=="close" or (not AUTO and start.time()>=CLOSE_START)
               code=os.environ["HOLDING_CODE"].strip()
               cost=float(os.environ["HOLDING_COST"])
               shares=int(os.environ["HOLDING_SHARES"])
@@ -292,15 +459,17 @@ jobs:
               sym=("sh" if code.startswith("6") else "sz")+code
               targets=[("持仓",sym,code,False),("上证指数","sh000001","000001",True),
                        ("深证成指","sz399001","399001",True)]
-              got={label:fetch(label,s,c,i) for label,s,c,i in targets}
+              got={label:fetch(label,s,c,i,closing) for label,s,c,i in targets}
               at=now()
-              if AUTO and (not session(at,True) or at.date()!=start.date()):
+              if AUTO and (at.date()!=start.date() or (mode=="close" and not CLOSE_START<=at.time()<CLOSE_END)
+                           or (mode=="intraday" and not session(at,True))):
+                  RESULT["decision"]="SKIP_SESSION_ENDED_DURING_REQUESTS"
                   print("SKIP: session ended during requests")
                   return
-              report=["## A股自动看盘 V1.2",
-                      "模式："+("自动监测" if AUTO else "手动测试"),
+              report=["## A股自动看盘 V1.3",
+                      "模式："+("收盘核验/补发" if closing else "自动监测" if AUTO else "手动测试"),
                       "报告时间："+at.strftime("%Y-%m-%d %H:%M:%S"),
-                      "5分钟已结束K线；以下为规则分析，不是买卖指令。"]
+                      "收盘补发核验当日15:00已结束K线；不视作盘中实时行情。" if closing else "5分钟已结束K线；以下为规则分析，不是买卖指令。"]
               info,missing,alerts={},[],[]
               for label,(df,source) in got.items():
                   if df is None:
@@ -308,14 +477,14 @@ jobs:
                       report.append(label+"：行情获取失败")
                       continue
                   stamp,price,ch,ratio,direction=metrics(df)
-                  ok=fresh(df,at)
+                  ok=valid(df,at,closing)
                   info[label]=(stamp,price,ch,ratio,direction,ok)
                   report.extend([f"### {label}"+(f" {code}" if label=="持仓" else ""),
-                      f"{source} | {stamp:%Y-%m-%d %H:%M} | "+("时效检查通过" if ok else "历史/延迟行情"),
+                      f"{source} | {stamp:%Y-%m-%d %H:%M} | "+(("当日收盘已核验" if closing else "时效检查通过") if ok else "未核验/历史行情"),
                       f"价格或点位：{price:.2f}；10分钟涨跌幅：{pct(ch)}"])
                   if not ok:
                       missing.append(label)
-                  if ok and label!="持仓" and ch is not None and abs(ch)>=0.5:
+                  if not closing and ok and label!="持仓" and ch is not None and abs(ch)>=0.5:
                       alerts.append(f"{label}10分钟异动 {pct(ch)}")
               h=info.get("持仓")
               if h:
@@ -330,7 +499,7 @@ jobs:
                       f"现金：{cash:.2f}元；估算总资产：{assets:.2f}元；仓位：{value/assets*100:.2f}%",
                       "未计额外费用或其他资产；以券商为准。",
                       "成交量倍数："+("暂无连续数据" if ratio is None else f"{ratio:.2f}倍")])
-                  if ok:
+                  if ok and not closing:
                       if ch is not None and abs(ch)>=1.5:
                           alerts.append("持仓10分钟快速"+("上涨" if ch>0 else "下跌"))
                       if ratio is not None and ratio>=2.5:
@@ -349,33 +518,50 @@ jobs:
                           if o and o[5] and o[0]==stamp and o[2] is not None:
                               report.append(f"持仓相对{label}10分钟强弱：{ch-o[2]:+.2f}个百分点")
               report.append("## 监测结论")
-              report.extend(alerts or ["未触发有效数据对应的初始预警规则。"])
+              report.extend(alerts or (["收盘核验模式，不触发盘中实时异动预警。"] if closing else ["未触发有效数据对应的初始预警规则。"]))
               if missing:
                   report.append("以下对象缺失或延迟，未据此发出实时行情预警："+"、".join(missing))
-              print("Fresh objects:",3-len(missing),"/3; Alert count:",len(alerts))
-              if not AUTO:
-                  push("manual","A股自动看盘 V1.2：测试报告",report)
-              elif T(15,0)<=at.time()<=T(15,10):
-                  if h and h[5] and h[0].time()==T(15,0):
-                      push("close","A股看盘 V1.2：收盘报告",report)
+              RESULT["data"]=str(3-len(missing))+"/3"
+              RESULT["alerts"]=len(alerts)
+              print("Valid objects:",RESULT["data"],"; Alert count:",len(alerts))
+              if mode=="dry_run":
+                  RESULT["decision"]="DRY_RUN_NO_PUSH"
+                  print("Dry run complete: no notification, no state write")
+              elif mode=="test_push":
+                  push("test_push","A股自动看盘 V1.3：手动测试",report)
+              elif mode=="close":
+                  if not missing:
+                      push("close","A股看盘 V1.3：收盘报告",report)
+                  elif h and h[5]:
+                      # Preserve V1.2's holding-confirmed behavior; after both data sources
+                      # were tried, send a visibly incomplete report rather than lose it.
+                      report.insert(2,"部分收盘数据缺失，以下明确标注未核验对象。")
+                      push("close","A股看盘 V1.3：收盘报告（部分数据缺失）",report)
                   else:
-                      push("fault","A股看盘：收盘行情未确认",report)
+                      RESULT["decision"]="CLOSE_DATA_PENDING"
+                      print("Closing data not verified; preserve slot for next compensation check")
               elif alerts:
                   bar=max(o[0] for o in info.values() if o[5]).isoformat()
                   push("alert","A股异动预警："+alerts[0],report,bar)
               elif missing:
                   push("fault","A股看盘：行情缺失或延迟",report)
               else:
+                  RESULT["decision"]="NO_ALERT_NO_PUSH"
                   print("No alert; no push")
               if all(df is None for df,_ in got.values()):
                   raise RuntimeError("All market sources failed")
-              print("MONITOR V1.2 COMPLETED")
+              print("MONITOR V1.3 COMPLETED")
 
           if __name__=="__main__":
               try:
                   main()
               except Exception as e:
                   log_error("Monitor failed",e)
-                  # No outer automatic retry/push: a send slot may already be reserved.
+                  RESULT["error"]=type(e).__name__
+                  if RESULT["decision"]=="STARTED":
+                      RESULT["decision"]="ERROR"
+                  # No outer automatic retry: a push reservation may already exist.
                   raise SystemExit(1)
+              finally:
+                  summary()
           PY
