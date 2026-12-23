@@ -1,1 +1,1 @@
-{"date": "2026-12-22", "count": 3, "last": 1797923045.256214, "bar": "2026-12-22T14:30:00+08:00", "closed": true, "close_status": "accepted", "close_attempts": 1, "last_status": "accepted", "last_kind": "close", "last_run": "50996274436", "last_close": 1797923045.256214, "close_data_coverage": "3/3"}
+{"date": "2026-12-23", "count": 1, "last": 1797992726.690473, "bar": "2026-12-23T10:25:00+08:00", "closed": false, "close_status": "not_attempted", "close_attempts": 0, "last_status": "reserved", "last_kind": "alert", "last_run": "51227814551"}
